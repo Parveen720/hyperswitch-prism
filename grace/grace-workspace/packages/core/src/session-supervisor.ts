@@ -1152,6 +1152,11 @@ export class SessionSupervisor {
    * `startSession(sessionId, capturedIntent)` to roll into a fresh engine.
    */
   async startSession(sessionId: string, intent?: StartIntent): Promise<ActiveChild> {
+
+    if (this.shuttingDown) {
+    throw new Error("Supervisor is shutting down");
+    }
+
     const existing = this.active.get(sessionId);
     if (existing && this.isAlive(existing.pid)) return existing;
     if (existing) {
@@ -1428,7 +1433,17 @@ export class SessionSupervisor {
     for (const ac of this.active.values()) {
       try { ac.child.kill("SIGTERM"); } catch { /* ignore */ }
     }
-    await sleep(TERM_GRACE_MS);
+    const shutdownDeadline = Date.now() + TERM_GRACE_MS;
+
+    while (this.active.size > 0) {
+    const remainingMs = shutdownDeadline - Date.now();
+
+    if (remainingMs <= 0) {
+       break;
+    }
+
+  await sleep(Math.min(50, remainingMs));
+}
     for (const ac of this.active.values()) {
       try { ac.child.kill("SIGKILL"); } catch { /* ignore */ }
     }

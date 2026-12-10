@@ -152,6 +152,22 @@ test("sessions:create keeps accepting the identifiers the dashboard sends", asyn
   assert.ok(reply.session.sessionId);
 });
 
+test("sessions:start rejects requests while the supervisor is shutting down", async () => {
+  supervisor.shuttingDown = true;
+
+  try {
+    const reply = await control(
+      "sessions:start",
+      { sessionId: "shutdown-test-session" },
+      "sessions:start:error"
+    );
+
+    assert.match(reply.error, /Supervisor is shutting down/);
+  } finally {
+    supervisor.shuttingDown = false;
+  }
+});
+
 test("generated token file is private to the owner", async () => {
   const { loadControlToken } = await import("../packages/core/dist/control-auth.js");
   const saved = process.env.TENXGRACE_WS_TOKEN;
