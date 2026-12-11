@@ -41,16 +41,31 @@ function connect(query, headers = {}) {
 }
 
 /** Sends a control message over an authenticated dashboard socket and waits for `replyType`. */
+
 function control(type, payload, replyType) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${PORT}?token=${TOKEN}`);
+    let requestSent = false;
+
     ws.on("error", reject);
+
     ws.on("open", () => {
-      ws.send(JSON.stringify({ type: "hello", payload: { role: "dashboard" } }));
-      ws.send(JSON.stringify({ type, payload }));
+      ws.send(JSON.stringify({
+        type: "hello",
+        payload: { role: "dashboard" },
+      }));
     });
+
     ws.on("message", (raw) => {
       const msg = JSON.parse(raw.toString());
+
+      // Wait until the dashboard has completed its handshake.
+      if (msg.type === "sessions:snapshot" && !requestSent) {
+        requestSent = true;
+        ws.send(JSON.stringify({ type, payload }));
+        return;
+      }
+
       if (msg.type === replyType) {
         ws.close();
         resolve(msg.payload);
@@ -58,6 +73,7 @@ function control(type, payload, replyType) {
     });
   });
 }
+
 
 const preflightWith = (projectRoot, fields) =>
   preflightCheckpoint.run({
@@ -150,6 +166,75 @@ test("sessions:create keeps accepting the identifiers the dashboard sends", asyn
     "sessions:created"
   );
   assert.ok(reply.session.sessionId);
+});
+
+test("sessions:start rejects requests while the supervisor is shutting down", async () => {
+  supervisor.shuttingDown = true;
+
+  try {
+    const reply = await control(
+      "sessions:start",
+      { sessionId: "shutdown-test-session" },
+      "sessions:start:error"
+    );
+
+    assert.match(reply.error, /Supervisor is shutting down/);
+  } finally {
+    supervisor.shuttingDown = false;
+  }
+});
+
+test("shutdown skips grace period when no sessions are active", () => {
+  const script = `
+    import { once } from "node:events";
+    import {
+      SessionManager,
+      SessionSupervisor,
+      StateManager,
+    } from "./packages/core/dist/index.js";
+
+    const state = new StateManager();
+    const supervisor = new SessionSupervisor(
+      state,
+      new SessionManager(state),
+      0,
+      { cliEntryPath: "/nonexistent" }
+    );
+
+    await once(supervisor.wss, "listening");
+
+    const originalExit = process.exit.bind(process);
+    process.exit = (code = 0) => {
+      process.exitCode = code;
+    };
+
+    const started = Date.now();
+    await supervisor.shutdown("test");
+    console.log("SHUTDOWN_ELAPSED_MS=" + (Date.now() - started));
+
+    originalExit(process.exitCode ?? 0);
+  `;
+
+  const output = execFileSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, TENXGRACE_WS_TOKEN: TOKEN },
+      encoding: "utf8",
+      timeout: 10000,
+    }
+  );
+
+  const match = output.match(/SHUTDOWN_ELAPSED_MS=(\d+)/);
+  assert.ok(match, `Could not find shutdown duration: ${output}`);
+
+  const elapsed = Number(match[1]);
+
+  assert.ok(
+    elapsed < 4500,
+    `Shutdown took ${elapsed}ms despite having no active sessions`
+  );
 });
 
 test("generated token file is private to the owner", async () => {
